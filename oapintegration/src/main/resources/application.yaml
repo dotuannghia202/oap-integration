@@ -1,0 +1,22 @@
+server:
+  port: 8080
+
+oap:
+  # Domain chuẩn theo Mục I.3 (Trang 4)
+  api-uri: "https://p2aplus.vnptvas.vn/apigw"
+  # Đường dẫn file sp_private.pem (Để trống hệ thống sẽ tự sinh key RSA 2048-bit trong RAM để bạn test trước)
+  private-key-path: ""
+
+  # Cấu hình cho từng dịch vụ theo Mục II (Trang 5)
+  number-verification:
+    client-id: "sp-nv-client-id"
+    redirect-uri: "https://sp.example.com/api/oap/number-verification/callback"
+    scope: "number-verification:verify"
+
+  otp-sms:
+    client-id: "sp-otp-client-id"
+    scope: "one-time-password-sms:send-validate"
+
+  mo-verification:
+    client-id: "sp-mo-client-id"
+    # MO không cần truyền scope (Trang 5 & 13)
