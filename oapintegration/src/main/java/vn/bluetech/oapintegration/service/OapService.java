@@ -4,6 +4,7 @@ import lombok.AccessLevel;
 import lombok.RequiredArgsConstructor;
 import lombok.experimental.FieldDefaults;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.util.LinkedMultiValueMap;
@@ -12,6 +13,8 @@ import org.springframework.web.client.RestClient;
 import org.springframework.web.util.UriComponentsBuilder;
 import vn.bluetech.oapintegration.config.OapProperties;
 import vn.bluetech.oapintegration.dto.OapDtos.*;
+import vn.bluetech.oapintegration.exception.GlobalExceptionHandler;
+import vn.bluetech.oapintegration.exception.OapIntegrationException;
 import vn.bluetech.oapintegration.util.OapJwtUtil;
 
 import java.time.Instant;
@@ -36,6 +39,9 @@ public class OapService {
     private record CachedToken(String accessToken, Instant expiresAt) {}
     Map<String, CachedToken> tokenCache = new ConcurrentHashMap<>();
 
+    // Lưu tạm state -> phoneNumber cần kiểm chứng (Thực tế sản phẩm nên lưu vào Redis với TTL 5 phút)
+    Map<String, String> statePhoneStore = new ConcurrentHashMap<>();
+
     // =========================================================================
     // PHẦN 1: LUỒNG NUMBER VERIFICATION (Mục IV, V, VI.1, VII - Trang 9 -> 14)
     // =========================================================================
@@ -44,6 +50,78 @@ public class OapService {
      * API 1: Tạo URL Xác thực thuê bao để Mobile App mở qua 3G/4G/5G (Mục V - Trang 9, 10, 11)
      * GET {api_uri}/authorize?client_id=...&state=...&request=...
      */
+    /**
+     * API 1: Tạo state, lưu ánh xạ state -> phoneNumber và trả về URL /authorize (Mục V - Trang 9, 10, 11)
+     */
+    public String startNumberVerification(String phoneNumber) throws Exception {
+        if (phoneNumber == null || phoneNumber.isBlank()) {
+            throw new OapIntegrationException(
+                    HttpStatus.BAD_REQUEST,
+                    "INVALID_ARGUMENT",
+                    "Số điện thoại không được để trống",
+                    GlobalExceptionHandler.resolveRecommendedAction(HttpStatus.BAD_REQUEST.value(), "INVALID_ARGUMENT")
+            );
+        }
+        String state = UUID.randomUUID().toString();
+        statePhoneStore.put(state, phoneNumber);
+        return buildAuthorizeUrl(state);
+    }
+
+    /**
+     * Xử lý callback từ OAP trả về redirect_uri: kiểm tra lỗi OAP (Mục X.1), xác thực state (CSRF),
+     * đổi code lấy access_token và gọi API kiểm chứng SĐT.
+     */
+    public Map<String, Object> handleNumberVerificationCallback(
+            String code,
+            String state,
+            String error,
+            String errorDescription) throws Exception {
+
+        if (error != null) {
+            log.warn("Number Verification thất bại từ OAP: error={}, desc={}", error, errorDescription);
+            String message = (errorDescription != null && !errorDescription.isBlank())
+                    ? errorDescription
+                    : "Number Verification thất bại từ OAP";
+            String recommendedAction = GlobalExceptionHandler.resolveRecommendedAction(HttpStatus.BAD_REQUEST.value(), error);
+            throw new OapIntegrationException(HttpStatus.BAD_REQUEST, error, message, recommendedAction);
+        }
+
+        String phoneNumber = (state != null) ? statePhoneStore.remove(state) : null;
+        if (phoneNumber == null) {
+            throw new OapIntegrationException(
+                    HttpStatus.BAD_REQUEST,
+                    "invalid_state",
+                    "State không hợp lệ hoặc đã hết hạn",
+                    "RESTART_AUTHORIZE_FLOW: Bắt đầu lại luồng Number Verification."
+            );
+        }
+
+        if (code == null || code.isBlank()) {
+            throw new OapIntegrationException(
+                    HttpStatus.BAD_REQUEST,
+                    "invalid_request",
+                    "Thiếu mã code từ OAP callback",
+                    GlobalExceptionHandler.resolveRecommendedAction(HttpStatus.BAD_REQUEST.value(), "invalid_request")
+            );
+        }
+
+        TokenResponse tokenResponse = exchangeCodeForToken(code);
+        if (tokenResponse == null || tokenResponse.getAccessToken() == null) {
+            throw new OapIntegrationException(
+                    HttpStatus.BAD_GATEWAY,
+                    "invalid_token_response",
+                    "Không lấy được access_token từ OAP",
+                    "RETRY_LATER_OR_FALLBACK: Thử lại hoặc chuyển sang phương thức xác thực dự phòng (MO/OTP SMS)."
+            );
+        }
+
+        boolean isVerified = verifyPhoneNumber(tokenResponse.getAccessToken(), phoneNumber);
+        return Map.of(
+                "phoneNumber", phoneNumber,
+                "devicePhoneNumberVerified", isVerified
+        );
+    }
+
     public String buildAuthorizeUrl(String state) throws Exception {
         String clientId = oapProperties.getNumberVerification().getClientId();
         String requestJwt = oapJwtUtil.generateAuthorizeRequestJwt(state);

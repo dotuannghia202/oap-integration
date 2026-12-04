@@ -36,3 +36,4 @@ build/
 *.pem
 *.key
 *.p12
+*.md
